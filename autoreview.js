@@ -14,6 +14,8 @@ sub('logs','View recent review outcomes');
 export async function initAutoReview(q){await q(`ALTER TABLE partner_tickets ADD COLUMN IF NOT EXISTS ai_notice_hash text; CREATE TABLE IF NOT EXISTS autoreview_config(guild text PRIMARY KEY,config jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS autoreview_events(id bigserial PRIMARY KEY,guild text NOT NULL,ticket bigint NOT NULL,applicant text NOT NULL,created timestamptz NOT NULL DEFAULT now(),outcome text NOT NULL DEFAULT 'pending',reason text,policy_hash text,outgoing text,proof_message text); CREATE INDEX IF NOT EXISTS autoreview_events_guild ON autoreview_events(guild,created); CREATE INDEX IF NOT EXISTS autoreview_events_ticket ON autoreview_events(ticket,created);`);}
 const busy=new Set();
+const configLocks=new Set();
+export async function withAutoReviewConfigLock(id,work){if(configLocks.has(id))throw Error('AutoReview settings busy. Try again.');configLocks.add(id);try{return await work();}finally{configLocks.delete(id);}}
 const queue=createReviewQueue();
 export function autoReviewService({client,q,get,maintenance,isDev}){
  const load=async id=>{const config=(await q('SELECT config FROM autoreview_config WHERE guild=$1',[id])).rows[0]?.config||defaults();delete config.daily;return config;};
@@ -43,6 +45,7 @@ export function autoReviewService({client,q,get,maintenance,isDev}){
  if(!i.guildId||!i.memberPermissions?.has(P.ManageGuild))throw Error('Manage Server required.');
  if(await maintenance()&&!isDev(i.user.id))throw Error('Maintenance mode.');
  await requireScoutPremium(q,i.guildId);
+ return await withAutoReviewConfigLock(i.guildId,async()=>{
  const s=await get(i.guildId),config=await load(i.guildId),o=i.options,a=o.getSubcommand();
  if(!s)throw Error('Run /quick setup first.');
  if(a==='logs'){const events=(await q('SELECT id,ticket,outcome,created,reason FROM autoreview_events WHERE guild=$1 ORDER BY id DESC LIMIT 8',[s.id])).rows;return reply(events.map(e=>'Review #'+e.id+' • Ticket '+e.ticket+' • '+e.outcome+' • '+new Date(e.created).toISOString()+(e.outcome==='error'?'\n'+storedDiagnostic(e.reason):'')).join('\n')||'No AI reviews.');}
@@ -52,15 +55,16 @@ export function autoReviewService({client,q,get,maintenance,isDev}){
  if(a==='requirements'){const v=o.getString('text');config.requirements=v==='none'?'':v;}
  await save(s.id,config);
  return reply('AI review: '+(config.enabled?'Enabled':'Disabled')+' • Mode: '+s.mode+' • Reviews: Unlimited • Cloudflare model: '+cloudflareModel()+'\n'+brackets.map(b=>b+': applicant '+config.rules[b].required+' / your server '+config.rules[b].outgoing).join('\n')+'\nManual mode never runs AI. Screenshots are not authenticated message evidence.');
+ });
  }catch(e){await reply('AutoReview: '+String(e.message).slice(0,350)).catch(console.error);}
  });
  return {
  async panel(i,action,value){
- if(!i.memberPermissions?.has(P.ManageGuild))throw Error('Manage Server required.');await requireScoutPremium(q,i.guildId);const config=await load(i.guildId);
+ if(!i.memberPermissions?.has(P.ManageGuild))throw Error('Manage Server required.');await requireScoutPremium(q,i.guildId);return await withAutoReviewConfigLock(i.guildId,async()=>{const config=await load(i.guildId);
  if(action==='toggle'){if(!config.enabled&&!cloudflareReady())throw Error('Operator must configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.');config.enabled=!config.enabled;}
  if(action==='pings'){const [b,required,outgoing]=value;if(!brackets.includes(b)||!pings.includes(required)||!pings.includes(outgoing))throw Error('Invalid bracket or ping');config.rules[b]={required,outgoing};}
  if(action==='requirements'){if(value.length>500)throw Error('Requirements must be at most 500 characters');config.requirements=value==='none'?'':value;}
- if(action!=='view')await save(i.guildId,config);return {...config,provider:'Cloudflare',model:cloudflareModel()};
+ if(action!=='view')await save(i.guildId,config);return {...config,provider:'Cloudflare',model:cloudflareModel()};});
  },
  async welcome(channel,s,t){
  let v=null;try{v=await current(s,t);}catch{}

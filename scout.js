@@ -1,10 +1,11 @@
 import {requireScoutPremium,scoutPremium} from './scout-premium.js';
 import {SlashCommandBuilder,PermissionFlagsBits as P,ChannelType as T,ActionRowBuilder,ButtonBuilder,ButtonStyle,MessageFlags} from 'discord.js';
+import {normalizeWebsite,websiteRows,MAX_WEBSITES} from './scout-websites.js';
 import {types,intervalMs,rank,inviteCode,inviteLinks,matches,providerNames,externalRows} from './scout-sources.js';
 const names={information:'📋・scout-information',discoveries:'🔎・smp-discoveries',claimed:'📌・claimed-leads',contacted:'📨・contacted-smps',partnered:'🤝・successful-partners',statistics:'📊・scout-statistics',leaderboard:'🏆・scout-leaderboard',settings:'⚙️・scout-settings',logs:'📝・scout-logs'};
 const restricted=k=>['settings','logs'].includes(k);
 const safe={parse:[]};
-const defaults=()=>({category:null,channels:{},roles:[],enabled:true,interval:60,lastScan:0,min:0,max:0,topic:'',type:'any',sources:{directory:true,modrinth:true,curseforge:false,feed:!!process.env.SCOUT_FEED_URL},blacklist:[]});
+const defaults=()=>({category:null,channels:{},roles:[],enabled:true,interval:60,lastScan:0,min:0,max:0,topic:'',type:'any',sources:{directory:true,modrinth:true,curseforge:false,feed:!!process.env.SCOUT_FEED_URL},blacklist:[],websites:[]});
 const roleOption=o=>o.setName('staff').setDescription('Optional additional staff role (e.g. Advertising Staff)');
 const cmd=new SlashCommandBuilder().setName('scout').setDescription('Premium: private Minecraft SMP discovery and partnership leads').setDMPermission(false);
 const sub=(name,d,fn=s=>s)=>cmd.addSubcommand(s=>fn(s.setName(name).setDescription(d)));
@@ -18,6 +19,12 @@ for(const [n,d] of [['stats','View lead totals'],['leads','View recent discovery
 sub('blacklist','Exclude a target server from discovery',s=>s.addStringOption(o=>o.setName('guild').setDescription('Discord server ID').setRequired(true)));
 for(const [n,d] of [['reset','Clear lead records'],['uninstall','Remove only Scout-created channels']])sub(n,d,s=>s.addStringOption(o=>o.setName('confirm').setDescription('Type '+n.toUpperCase()).setRequired(true)));
 export const scoutCommand=cmd;
+export const sourceCommand=new SlashCommandBuilder().setName('source').setDescription('Premium: manage custom Star Scout website sources').setDMPermission(false);
+const websiteOption=o=>o.setName('url').setDescription('Public HTTPS listing page URL').setRequired(true).setMaxLength(350);
+sourceCommand.addSubcommand(s=>s.setName('website').setDescription('Register a website for Scout discovery').addStringOption(websiteOption));
+sourceCommand.addSubcommand(s=>s.setName('list').setDescription('List configured website sources'));
+sourceCommand.addSubcommand(s=>s.setName('remove').setDescription('Remove a website source').addStringOption(websiteOption));
+sourceCommand.addSubcommand(s=>s.setName('test').setDescription('Test a registered website source').addStringOption(websiteOption));
 export async function initScout(q){await q(`CREATE TABLE IF NOT EXISTS scout_config(guild text PRIMARY KEY,config jsonb NOT NULL); CREATE TABLE IF NOT EXISTS scout_leads(guild text NOT NULL,target text NOT NULL,name text NOT NULL,invite text NOT NULL,members integer,source text NOT NULL,status text NOT NULL DEFAULT 'new',claimed_by text,created timestamptz DEFAULT now(),PRIMARY KEY(guild,target));`);}
 const buttons=id=>[new ActionRowBuilder().addComponents(...[['claimed','Claim'],['contacted','Contacted'],['partnered','Partnered'],['ignored','Ignore'],['declined','Declined']].map(([k,label])=>new ButtonBuilder().setCustomId('scout:'+k+':'+id).setLabel(label).setStyle(ButtonStyle.Secondary)))];
 const line=l=>`**${l.name}** • ${l.members??'Unknown'} members • Bracket: ${rank(l.members)}\n${l.invite}\nSource: ${l.source} • ID: ${l.target} • Status: ${l.status}`;
@@ -34,8 +41,9 @@ function privateChannel(c,g,r,s,key){
  if(!list.get(g.id)?.deny.has(P.ViewChannel)||list.get(g.id)?.allow.has(P.ViewChannel))return false;
  return [...list.values()].every(o=>!o.allow.has(P.ViewChannel)||allowed.has(o.id));
 }
+const locks=new Set();
+export async function withScoutConfigLock(id,work){if(locks.has(id))throw Error('Scout is busy. Try again shortly.');locks.add(id);try{return await work();}finally{locks.delete(id);}}
 export function installScout({client,q,get,maintenance,isDev}){
- const locks=new Set();
  const load=async id=>(await q('SELECT config FROM scout_config WHERE guild=$1',[id])).rows[0]?.config||defaults();
  const save=(id,s)=>q('INSERT INTO scout_config(guild,config) VALUES($1,$2::jsonb) ON CONFLICT(guild) DO UPDATE SET config=EXCLUDED.config',[id,JSON.stringify(s)]);
  async function post(g,r,s,key,content,components=[]){
@@ -58,7 +66,7 @@ export function installScout({client,q,get,maintenance,isDev}){
  let c=s.channels[key]?await g.channels.fetch(s.channels[key]).catch(()=>null):null;
  if(c&&(c.type!==T.GuildText||c.parentId!==cat.id))throw Error('Scout channel moved or invalid: '+name);
  if(!c){c=await g.channels.create({name,type:T.GuildText,parent:cat.id,permissionOverwrites:overwrites(g,r,s,key)});s.channels[key]=c.id;await save(g.id,s);
- await post(g,r,s,key,key==='information'?'**Star Scout • Premium** — Staff review discovered Minecraft communities, claim leads and manually contact owners. Use /scout leads or /scout search. Discovery is not a partnership approval.':key==='settings'?'Use /scout settings, /scout filters and /scout source to configure Scout.':'**Star Scout • '+key+'**');}
+ await post(g,r,s,key,key==='information'?'**Star Scout • Premium** — Staff review discovered Minecraft communities, claim leads and manually contact owners. Use /scout leads or /scout search. Discovery is not a partnership approval.':key==='settings'?'Use /scout settings, /scout filters, /scout source and /source website to configure Scout.':'**Star Scout • '+key+'**');}
  else await c.permissionOverwrites.set(overwrites(g,r,s,key));
  }
  }
@@ -73,10 +81,13 @@ export function installScout({client,q,get,maintenance,isDev}){
  await g.roles.fetch();const c=await g.channels.fetch(s.channels.discoveries,{force:true}).catch(()=>null);
  if(!privateChannel(c,g,r,s,'discoveries'))throw Error('Discovery channel is not private. Run /scout repair.');
  s.lastScan=Date.now();await save(g.id,s);let added=0,ok=0;const errors=[],seenCodes=new Set(),candidates=[];
+ for(const url of (Array.isArray(s.websites)?s.websites:[]).slice(0,MAX_WEBSITES)){
+ await requireScoutPremium(q,g.id);
+ let label='website';try{label='website:'+new URL(normalizeWebsite(url)).hostname;const data=await websiteRows(url);ok++;for(const row of data.slice(0,20))if(matches(row,s))candidates.push({...row,source:label});}catch(e){errors.push(label+': '+String(e.message).slice(0,140));}}
  for(const name of providerNames().filter(n=>s.sources[n])){await requireScoutPremium(q,g.id);try{const data=await rows(name,g);ok++;for(const row of data)if(matches(row,s))candidates.push({...row,source:name});}catch(e){errors.push(name+': '+String(e.message).slice(0,180));}}
  let checks=0;
  for(const row of candidates){if(added>=20||checks>=60)break;
- for(const url of [...new Set([row.invite,...inviteLinks(row.description)])]){if(added>=20||checks>=60)break;
+ for(const url of [...new Set([row.invite,...(row.source.startsWith('website:')?[]:inviteLinks(row.description))])]){if(added>=20||checks>=60)break;
  const code=inviteCode(url);if(!code||seenCodes.has(code))continue;seenCodes.add(code);checks++;
  const inv=await client.fetchInvite(code,{withCounts:true}).catch(()=>null),id=inv?.guild?.id;
  if(!id||id===g.id||s.blacklist.includes(id))continue;
@@ -95,7 +106,7 @@ export function installScout({client,q,get,maintenance,isDev}){
  }
  const resultText=v=>`Discovered ${v.added} new SMP candidates. ${v.ok} sources completed.${v.errors.length?'\nSource warnings: '+v.errors.join('; '):''}`;
  client.on('interactionCreate',async i=>{
- if(!(i.isChatInputCommand()&&i.commandName==='scout')&&!(i.isButton()&&i.customId.startsWith('scout:')))return;
+ if(!(i.isChatInputCommand()&&['scout','source'].includes(i.commandName))&&!(i.isButton()&&i.customId.startsWith('scout:')))return;
  let locked=false;const reply=content=>i.editReply({content:String(content).slice(0,1900),allowedMentions:safe});
  try{
  await i.deferReply({flags:MessageFlags.Ephemeral});
@@ -113,6 +124,21 @@ export function installScout({client,q,get,maintenance,isDev}){
  if(!staff(i,r,s))throw Error('Scout is staff-only.');
  if(!s.category)throw Error('Run /scout setup first.');
  if(!['stats','leaderboard','leads','search','lead-action'].includes(action)&&!manager(i,r))throw Error('Partnership Manager or Administrator required.');
+ if(i.isChatInputCommand()&&i.commandName==='source'){
+ const websites=Array.isArray(s.websites)?s.websites:[];
+ if(action==='list')return reply(websites.length?websites.map((u,idx)=>(idx+1)+'. '+u).join('\n'):'No custom websites. Use /source website.');
+ const url=normalizeWebsite(o.getString('url',true));
+ if(action==='remove'){if(!websites.includes(url))throw Error('Website source not found.');s.websites=websites.filter(u=>u!==url);await save(id,s);return reply('Website removed from future scans.');}
+ if(action==='test'){if(!websites.includes(url))throw Error('Register this website with /source website first.');const data=await websiteRows(url);return reply('Website returned '+data.length+' Minecraft candidate listings before invite validation and filters.');}
+ if(action!=='website')throw Error('Unknown website source action.');
+ if(websites.includes(url))return reply('Website already registered. Use /source test or /scout search.');
+ if(websites.length>=MAX_WEBSITES)throw Error('Maximum '+MAX_WEBSITES+' website sources per server. Remove one first.');
+ await requireScoutPremium(q,id);
+ const data=await websiteRows(url);
+ await requireScoutPremium(q,id);
+ s.websites=[...websites,url];await save(id,s);
+ return reply('Website added. Found '+data.length+' Minecraft candidate listings before invite validation and filters. '+(data.length?'':'No matching invites yet; future scans will retry. ' )+'Use /scout search or wait for the next scheduled scan.');
+ }
  if(action==='lead-action'){
  const [,status,target]=i.customId.split(':');
  if(!['claimed','contacted','partnered','ignored','declined'].includes(status))throw Error('Invalid action');
@@ -160,7 +186,7 @@ export function installScout({client,q,get,maintenance,isDev}){
  try{const r=await get(id),s=await load(id);
  if(action==='setup'){await setup(i.guild,r,s);await save(id,s);}
  if(action==='toggle'||action==='interval'){if(!s.category)throw Error('Run Scout setup first.');if(action==='toggle')s.enabled=!s.enabled;else {const min=Number(value);if(!Number.isInteger(min)||min<5||min>60)throw Error('Interval must be 5–60 minutes.');s.interval=min;}await save(id,s);}
- return {installed:!!s.category,enabled:s.enabled,interval:s.interval,sources:s.sources};
+ return {installed:!!s.category,enabled:s.enabled,interval:s.interval,sources:s.sources,websites:s.websites||[]};
  }finally{locks.delete(id);}
  };
 

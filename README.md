@@ -74,3 +74,9 @@ Cloudflare is now the only AI provider. See UPGRADE-1.12.6.md for the complete s
 
 ## Incomplete Cloudflare response fix (1.12.7)
 See UPGRADE-1.12.7.md. Existing Cloudflare configuration is unchanged.
+
+## Custom website sources (1.12.8)
+Use /source website, /source list, /source test and /source remove. See UPGRADE-1.12.8.md.
+
+## Remote developer settings (1.12.9)
+Use /dev settings server:<id>; see UPGRADE-1.12.9.md for supported edits and security controls.
